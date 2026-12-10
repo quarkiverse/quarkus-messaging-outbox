@@ -2,6 +2,7 @@ package io.quarkiverse.messaging.outbox.test;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.awaitility.Awaitility.await;
 
 import java.time.Duration;
 import java.time.Instant;
@@ -405,11 +406,13 @@ public class HibernateOrmStoreTest {
         service.persistInTransaction(store1, "msg-2");
         service.persistInTransaction(store1, "msg-3");
 
-        // relay-1 acquires a very short lease and claims records
-        store1.holdLease(Duration.ofMillis(50)).await().indefinitely();
+        // relay-1 acquires a short lease and claims records. Long enough to still hold when relay-2 tries, on a
+        // slow database too.
+        store1.holdLease(Duration.ofSeconds(1)).await().indefinitely();
         List<OutboxRecord> claimed1 = store1.claim(
-                new ClaimRequest(10, Duration.ofMillis(50), true, Set.of()))
+                new ClaimRequest(10, Duration.ofSeconds(1), true, Set.of()))
                 .await().indefinitely();
+        Instant claimsExpire = Instant.now().plusSeconds(1);
         assertThat(claimed1).hasSize(3);
 
         // relay-2 cannot claim while relay-1's lease is active
@@ -421,12 +424,10 @@ public class HibernateOrmStoreTest {
                 new ClaimRequest(10, Duration.ofSeconds(30), true, Set.of()))
                 .await().indefinitely()).isInstanceOf(LeaseLostException.class);
 
-        // Wait for relay-1's lease and claims to expire
-        Thread.sleep(100);
-
-        // relay-2 takes over the lease
-        boolean acquired2After = store2.holdLease(Duration.ofSeconds(30)).await().indefinitely();
-        assertThat(acquired2After).isTrue();
+        // relay-2 takes over the lease once relay-1's has expired, then waits for the claims to expire too
+        await().atMost(Duration.ofSeconds(5))
+                .until(() -> store2.holdLease(Duration.ofSeconds(30)).await().indefinitely());
+        await().atMost(Duration.ofSeconds(5)).until(() -> Instant.now().isAfter(claimsExpire));
 
         // relay-2 claims the expired records
         List<OutboxRecord> claimed2After = store2.claim(
