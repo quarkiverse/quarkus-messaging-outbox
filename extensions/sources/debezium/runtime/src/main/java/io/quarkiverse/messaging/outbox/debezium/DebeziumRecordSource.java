@@ -90,7 +90,9 @@ public final class DebeziumRecordSource implements OutboxRecordSource {
     private final Map<String, Deque<OutboxRecord>> waiting = new LinkedHashMap<>();
     /**
      * The batches each unsettled record belongs to. Usually one: a record can appear twice when it is committed
-     * while the snapshot runs, and both batches wait for it.
+     * while the snapshot runs, and both batches wait for it. An empty list means the record was settled before
+     * all batches that contain it arrived: a streaming batch that sees it skips it instead of re-adding it to
+     * the backlog.
      */
     private final Map<UUID, List<Batch>> batches = new HashMap<>();
 
@@ -150,7 +152,7 @@ public final class DebeziumRecordSource implements OutboxRecordSource {
     @Override
     public Uni<Void> close(List<OutboxRecord> unsent) {
         // Unsent records stay pending in the table: the next reader's snapshot finds them.
-        return Uni.createFrom().<Boolean> deferred(() -> store.holdLease(Duration.ZERO))
+        return Uni.createFrom().deferred(() -> store.holdLease(Duration.ZERO))
                 .onFailure().invoke(e -> log.warnf(e, "Failed to give up the lease on channel '%s'", channel))
                 .onFailure().recoverWithNull()
                 .replaceWithVoid();
@@ -164,7 +166,7 @@ public final class DebeziumRecordSource implements OutboxRecordSource {
         }
         boolean acquire = !leaseHeld;
         leaseRequestPending = true;
-        Uni.createFrom().<Boolean> deferred(() -> store.holdLease(leaseDuration, acquire))
+        Uni.createFrom().deferred(() -> store.holdLease(leaseDuration, acquire))
                 .emitOn(context)
                 .subscribe().with(held -> {
                     leaseRequestPending = false;
@@ -258,16 +260,27 @@ public final class DebeziumRecordSource implements OutboxRecordSource {
             batch.settled.cancel(false);
             return;
         }
+        boolean overlap = false;
         for (OutboxRecord record : records) {
             List<Batch> owners = batches.get(record.getId());
             if (owners != null) {
-                owners.add(batch); // already on its way: this batch waits for the same outcome
+                overlap = true;
+                if (owners.isEmpty()) {
+                    if (--batch.remaining == 0) {
+                        batch.settled.complete(null);
+                    }
+                } else {
+                    owners.add(batch);
+                }
                 continue;
             }
             owners = new ArrayList<>(1);
             owners.add(batch);
             batches.put(record.getId(), owners);
             backlog.add(record);
+        }
+        if (!overlap) {
+            batches.values().removeIf(List::isEmpty);
         }
         drain();
     }
@@ -306,13 +319,14 @@ public final class DebeziumRecordSource implements OutboxRecordSource {
     }
 
     private void settle(OutboxRecord record) {
-        List<Batch> owners = batches.remove(record.getId());
+        List<Batch> owners = batches.get(record.getId());
         if (owners != null) {
             for (Batch batch : owners) {
                 if (--batch.remaining == 0) {
                     batch.settled.complete(null);
                 }
             }
+            owners.clear();
         }
         drain();
     }
