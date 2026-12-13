@@ -4,7 +4,7 @@
     <parent>
         <groupId>io.quarkiverse.messaging.outbox</groupId>
         <artifactId>quarkus-messaging-outbox-hibernate-reactive-parent</artifactId>
-        <version>0.3.0</version>
+        <version>999-SNAPSHOT</version>
     </parent>
     <artifactId>quarkus-messaging-outbox-hibernate-reactive-deployment</artifactId>
     <name>Quarkus Messaging Outbox - Hibernate Reactive - Deployment</name>
